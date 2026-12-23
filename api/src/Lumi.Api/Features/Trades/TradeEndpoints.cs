@@ -104,6 +104,7 @@ public static class TradeEndpoints
         {
             await using var conn = await db.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
+            if (await SessionAccess.GuardAsync(tx, user, ct) is { } sessionError) return sessionError;
 
             var stored = await OpKeys.FindAsync(conn, tx, playerId, opKey, ct);
             if (stored != null)
@@ -202,6 +203,7 @@ public static class TradeEndpoints
         {
             await using var conn = await db.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
+            if (await SessionAccess.GuardAsync(tx, user, ct) is { } sessionError) return sessionError;
 
             // Khóa đề nghị trước rồi mới đọc mã op: accept và cancel cùng lúc thì chỉ một bên thắng
             var trade = await LockAsync(conn, tx, id, ct);
@@ -254,6 +256,7 @@ public static class TradeEndpoints
             await OpKeys.SaveAsync(conn, tx, playerId, opKey, 200, json, ct);
             await ActionLog.WriteAsync(conn, playerId, "trade." + outcome.ToLowerInvariant(),
                 new { tradeId = id, trade.FromPlayer, trade.ToPlayer, trade.OfferCard, trade.OfferCount, trade.RequestCard, trade.RequestCount }, tx, ct);
+            await UpdateRelay.Notify(tx, trade.ToPlayer.ToString(), ct);
             await tx.CommitAsync(ct);
 
             return Results.Content(json, "application/json", statusCode: 200);
@@ -343,7 +346,7 @@ with expired as (
 insert into inbox_items (id, player_id, kind, payload)
 select gen_random_uuid(), from_player, 'TradeReturned',
        jsonb_build_object('tradeId', id, 'resourceId', offer_card_id, 'amount', offer_count, 'reason', 'expired')
-from expired";
+from expired returning pg_notify('lumi_updates', player_id::text)";
 
     public static async Task<int> RunOnceAsync(NpgsqlDataSource db, CancellationToken ct = default)
     {

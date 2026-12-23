@@ -29,7 +29,12 @@ public sealed record GameConfig
     public int SyncInboxSeconds { get; init; } = 60;
     public int SaveUploadSeconds { get; init; } = 300;
     public int WorldMaxTiles { get; init; } = 500;
+    /// <summary>Market base value of every creature card (market.baseValue.card.*), sorted by id. Older games ignore it.</summary>
+    public MarketCardBaseValue[] MarketCardBaseValues { get; init; } = [];
 }
+
+/// <summary>One card base value: id is "card.creature_x", as the game names market items.</summary>
+public sealed record MarketCardBaseValue(string Id, int BaseValue);
 
 /// <summary>
 /// Đọc game_config. Giữ trong bộ nhớ 30 giây để mỗi request không phải đọc bảng;
@@ -39,22 +44,33 @@ public sealed class GameConfigService(NpgsqlDataSource db)
 {
     private static readonly TimeSpan CacheFor = TimeSpan.FromSeconds(30);
     private readonly SemaphoreSlim _lock = new(1, 1);
-    private GameConfig? _cached;
+    private volatile GameConfig? _cached;
+    private readonly object _publish = new();
+    private int _generation;
+    private IReadOnlyDictionary<string, string> _values = new Dictionary<string, string>();
     private DateTimeOffset _loadedAt;
 
     /// <summary>Bỏ cache để lần đọc kế tiếp lấy giá trị mới (dùng sau khi admin đổi tham số).</summary>
-    public void Invalidate() => _cached = null;
+    public void Invalidate()
+    {
+        lock (_publish)
+        {
+            _generation++;
+            _cached = null;
+        }
+    }
 
     public async Task<GameConfig> GetAsync(CancellationToken ct = default)
     {
-        if (_cached != null && DateTimeOffset.UtcNow - _loadedAt < CacheFor)
-            return _cached;
+        if (_cached is { } snapshot && DateTimeOffset.UtcNow - _loadedAt < CacheFor)
+            return snapshot;
 
         await _lock.WaitAsync(ct);
         try
         {
-            if (_cached != null && DateTimeOffset.UtcNow - _loadedAt < CacheFor)
-                return _cached;
+            if (_cached is { } current && DateTimeOffset.UtcNow - _loadedAt < CacheFor)
+                return current;
+            var generation = Volatile.Read(ref _generation);
 
             var values = new Dictionary<string, string>();
             await using (var conn = await db.OpenConnectionAsync(ct))
@@ -66,7 +82,8 @@ public sealed class GameConfigService(NpgsqlDataSource db)
             }
 
             var defaults = new GameConfig();
-            _cached = new GameConfig
+            _values = values;
+            var loaded = new GameConfig
             {
                 MarketFeePercent = Int(values, "market.feePercent", defaults.MarketFeePercent),
                 MarketMaxActiveListings = Int(values, "market.maxActiveListings", defaults.MarketMaxActiveListings),
@@ -89,16 +106,49 @@ public sealed class GameConfigService(NpgsqlDataSource db)
                 ObstacleNewPlayerProtectionHours = Int(values, "obstacle.newPlayerProtectionHours", defaults.ObstacleNewPlayerProtectionHours),
                 SyncInboxSeconds = Int(values, "sync.inboxSeconds", defaults.SyncInboxSeconds),
                 SaveUploadSeconds = Int(values, "save.uploadSeconds", defaults.SaveUploadSeconds),
-                WorldMaxTiles = Int(values, "world.maxTiles", defaults.WorldMaxTiles)
+                WorldMaxTiles = Int(values, "world.maxTiles", defaults.WorldMaxTiles),
+                MarketCardBaseValues = CardBaseValues(values)
             };
             _loadedAt = DateTimeOffset.UtcNow;
-            return _cached;
+            // A read started before an admin commit must not repopulate the cache afterwards.
+            lock (_publish)
+            {
+                if (generation == _generation) _cached = loaded;
+            }
+            return loaded;
         }
         finally
         {
             _lock.Release();
         }
     }
+
+    private const string CardBaseValuePrefix = "market.baseValue.card.";
+
+    private static MarketCardBaseValue[] CardBaseValues(Dictionary<string, string> values) =>
+        values.Where(kv => kv.Key.StartsWith(CardBaseValuePrefix, StringComparison.Ordinal))
+            .Select(kv => (id: kv.Key["market.baseValue.".Length..],
+                ok: int.TryParse(kv.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int v), v))
+            .Where(x => x.ok)
+            .OrderBy(x => x.id, StringComparer.Ordinal)
+            .Select(x => new MarketCardBaseValue(x.id, x.v))
+            .ToArray();
+
+    /// <summary>
+    /// Toàn bộ cặp key/value của game_config (cùng cache 30 giây với GetAsync), cho các khóa không nằm trong
+    /// GameConfig như site.download.* của trang Tải game.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, string>> GetValuesAsync(CancellationToken ct = default)
+    {
+        await GetAsync(ct);
+        return _values;
+    }
+
+    /// <summary>
+    /// Giá trị trong lần đọc gần nhất (không chạm DB), cho chỗ không await được như header của file tĩnh.
+    /// Middleware SitePages.UseSiteConfigWarmup đã gọi GetValuesAsync trước đó nên giá trị không quá 30 giây.
+    /// </summary>
+    public string? CachedValue(string key) => _values.TryGetValue(key, out var v) ? v : null;
 
     private static int Int(Dictionary<string, string> values, string key, int fallback) =>
         values.TryGetValue(key, out var raw) && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)

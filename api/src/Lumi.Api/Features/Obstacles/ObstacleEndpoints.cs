@@ -48,6 +48,7 @@ public static class ObstacleEndpoints
         {
             await using var conn = await db.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
+            if (await SessionAccess.GuardAsync(tx, user, ct) is { } sessionError) return sessionError;
 
             // Khóa cả hai người chơi theo thứ tự id để hai chiều gửi cùng lúc không tự khóa nhau
             var players = await LockPlayersAsync(conn, tx, senderId, playerId, ct);
@@ -72,6 +73,17 @@ public static class ObstacleEndpoints
 
             if (!HasTile(snapshot, q, r))
                 return ApiProblem.Create(400, ErrorCodes.ObstacleTileNotFound, "That tile is not in this world.");
+
+            // Each disaster belongs to one island; the owner's game drops a mismatched one, so refuse it here
+            // (the sender's game refunds the fee on a 4xx). Nothing is written for a refused request.
+            string island = IslandOf(q, r);
+            if (!KindFitsIsland(kind, island))
+                return ApiProblem.Create(400, ErrorCodes.ObstacleKindNotAllowed,
+                    $"'{kind}' cannot be sent to a tile on the {island} island.");
+            // The game never erupts the volcano on its own crater tile (the desert centre).
+            if (kind == "VolcanicEruption" && IsIslandCenter("desert", q, r))
+                return ApiProblem.Create(400, ErrorCodes.ObstacleKindNotAllowed,
+                    "'VolcanicEruption' cannot be sent to the volcano at the centre of the desert island.");
 
             long sentToday = await CountSentTodayAsync(conn, tx, senderId, ct);
             if (sentToday >= cfg.ObstacleDailyLimit)
@@ -117,7 +129,7 @@ public static class ObstacleEndpoints
         NpgsqlConnection conn, NpgsqlTransaction tx, Guid a, Guid b, CancellationToken ct)
     {
         await using var cmd = new NpgsqlCommand(
-            "select id, display_name, created_at from players where id = any(@ids) and not is_suspended order by id for update", conn, tx);
+            "select id, display_name, created_at from players where id = any(@ids) and not player_locked(is_suspended,suspended_until) order by id for update", conn, tx);
         cmd.Parameters.AddWithValue("ids", new[] { a, b });
 
         var rows = new Dictionary<Guid, PlayerRow>();
@@ -134,6 +146,38 @@ public static class ObstacleEndpoints
         cmd.Parameters.AddWithValue("p", playerId);
         return (string?)await cmd.ExecuteScalarAsync(ct);
     }
+
+    /// <summary>Island centres, same ids and order as the game's IslandCatalog.asset.</summary>
+    internal static readonly (string Id, int Q, int R)[] IslandCenters =
+        [("starter", 0, 0), ("wet", 45, 0), ("desert", 90, 0), ("frost", 135, 0)];
+
+    /// <summary>The island whose centre is nearest in hex steps (axial q, r); a tie goes to the earlier island.</summary>
+    internal static string IslandOf(int q, int r)
+    {
+        string best = IslandCenters[0].Id;
+        long bestDistance = long.MaxValue;
+        foreach (var (id, cq, cr) in IslandCenters)
+        {
+            long dq = (long)q - cq, dr = (long)r - cr;
+            long distance = (Math.Abs(dq) + Math.Abs(dr) + Math.Abs(dq + dr)) / 2;
+            if (distance < bestDistance) { best = id; bestDistance = distance; }
+        }
+        return best;
+    }
+
+    internal static bool IsIslandCenter(string island, int q, int r) =>
+        IslandCenters.Any(c => c.Id == island && c.Q == q && c.R == r);
+
+    /// <summary>Which island each disaster kind may target (names match the game's DisasterKind).</summary>
+    internal static bool KindFitsIsland(string kind, string island) => kind switch
+    {
+        "Obstacle" => true,
+        "ForestFire" => island == "starter",
+        "Cyclone" or "Drought" or "BarrenLand" => island is "starter" or "wet",
+        "Sandstorm" or "Heatwave" or "VolcanicEruption" => island == "desert",
+        "FrostGale" or "Blizzard" or "Hailstorm" => island == "frost",
+        _ => false
+    };
 
     /// <summary>Ô (q, r) có trong snapshot không. Snapshot đã được kiểm tra khung khi đăng lên.</summary>
     private static bool HasTile(string snapshotJson, int q, int r)

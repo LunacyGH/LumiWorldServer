@@ -14,11 +14,11 @@ public sealed class LumiApiFactory : WebApplicationFactory<Program>
 {
     public static readonly string OwnerConnectionString =
         Environment.GetEnvironmentVariable("LUMI_TEST_OWNER_DB")
-        ?? "Host=localhost;Port=5432;Database=lumi_test;Username=lumi_owner;Password=" + Environment.GetEnvironmentVariable("LUMI_OWNER_PASSWORD");
+        ?? "Host=localhost;Port=5432;Database=lumi_test;Username=lumi_owner;Password=1234";
 
     public static readonly string ConnectionString =
         Environment.GetEnvironmentVariable("LUMI_TEST_DB")
-        ?? "Host=localhost;Port=5432;Database=lumi_test;Username=lumi_app;Password=" + Environment.GetEnvironmentVariable("LUMI_APP_PASSWORD");
+        ?? "Host=localhost;Port=5432;Database=lumi_test;Username=lumi_app;Password=1234";
 
     public static readonly string MigrationsDir = Path.Combine(
         Environment.GetEnvironmentVariable("LUMI_DB_DIR") ?? @"D:\LumiDB", "migrations");
@@ -65,6 +65,9 @@ public sealed class LumiApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("ConnectionStrings:Lumi", ConnectionString);
         builder.UseSetting("Jwt:Key", "test-only-key-0123456789abcdef0123456789");
         builder.UseSetting("RateLimit:AuthPerMinute", "1000");
+        builder.UseSetting("RateLimit:PublicPerMinute", "1000");
+        // Xếp hạng công khai không giữ cache trong test: thay đổi (ẩn, khóa người chơi) thấy ngay
+        builder.UseSetting("Leaderboards:PublicCacheSeconds", "0");
     }
 }
 

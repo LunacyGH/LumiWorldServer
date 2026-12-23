@@ -29,7 +29,7 @@ public sealed class AdminTests(LumiApiFactory factory)
     {
         var admin = await factory.CreateClient().RegisterAsync();
         await ExecAsync("update players set role = 'admin' where id = @p", admin.PlayerId);
-        return admin;
+        return await factory.AdminLoginAsync(admin);
     }
 
     private static async Task<HttpResponseMessage> PostWithKeyAsync(HttpClient client, string url, object? body)
@@ -40,8 +40,7 @@ public sealed class AdminTests(LumiApiFactory factory)
     }
 
     private async Task<JsonElement> SetFeeAsync(ApiHelpers.Auth admin, string value) =>
-        await (await factory.As(admin).PutAsJsonAsync("/api/v1/admin/config",
-            new { key = "market.feePercent", value })).JsonAsync();
+        await (await factory.As(admin).SetConfigAsync("market.feePercent",value)).JsonAsync();
 
     [Fact]
     public async Task Players_cannot_read_or_change_config()
@@ -60,15 +59,18 @@ public sealed class AdminTests(LumiApiFactory factory)
     [Fact]
     public async Task Admin_rights_follow_the_database_not_the_token()
     {
-        // Token lấy lúc còn là người chơi, nhưng quyền đọc từ bảng players mỗi lần gọi
+        // Quyền đọc từ bảng players mỗi lần gọi; token admin lấy lúc còn là admin mất tác dụng khi bị hạ quyền
         var player = await factory.CreateClient().RegisterAsync();
         Assert.Equal(HttpStatusCode.Forbidden, (await factory.As(player).GetAsync("/api/v1/admin/config")).StatusCode);
 
         await ExecAsync("update players set role = 'admin' where id = @p", player.PlayerId);
-        Assert.Equal(HttpStatusCode.OK, (await factory.As(player).GetAsync("/api/v1/admin/config")).StatusCode);
+        var adminToken = await factory.AdminLoginAsync(player);
+        Assert.Equal(HttpStatusCode.OK, (await factory.As(adminToken).GetAsync("/api/v1/admin/config")).StatusCode);
 
         await ExecAsync("update players set role = 'player' where id = @p", player.PlayerId);
-        Assert.Equal(HttpStatusCode.Forbidden, (await factory.As(player).GetAsync("/api/v1/admin/config")).StatusCode);
+        var demoted = await factory.As(adminToken).GetAsync("/api/v1/admin/config");
+        Assert.Equal(HttpStatusCode.Forbidden, demoted.StatusCode);
+        Assert.Equal("FORBIDDEN", await demoted.CodeAsync());
     }
 
     [Fact]
@@ -159,7 +161,7 @@ public sealed class AdminTests(LumiApiFactory factory)
         var b = await factory.CreateClient().RegisterAsync();
 
         Task<HttpResponseMessage> Set(string key, string value) =>
-            client.PutAsJsonAsync("/api/v1/admin/config", new { key, value });
+            client.SetConfigAsync(key,value);
         Task<HttpResponseMessage> Offer(int count) => PostWithKeyAsync(factory.As(a), "/api/v1/trades", new
         {
             toPlayerId = b.PlayerId,
@@ -185,7 +187,7 @@ public sealed class AdminTests(LumiApiFactory factory)
             Assert.Equal("CONFIG_VALUE_INVALID", await (await Set("trade.offerHours", "0")).CodeAsync());
             Assert.Equal("CONFIG_VALUE_INVALID", await (await Set("trade.offerHours", "721")).CodeAsync());
             Assert.Equal("CONFIG_VALUE_INVALID", await (await Set("market.maxCardsPerListing", "0")).CodeAsync());
-            Assert.Equal("CONFIG_KEY_UNKNOWN", await (await Set("trade.nope", "1")).CodeAsync());
+            Assert.Equal("CONFIG_KEY_UNKNOWN", await (await client.PutAsJsonAsync("/api/v1/admin/config",new {key="trade.nope",value="1",version="0",reason="QA"})).CodeAsync());
         }
         finally
         {
@@ -242,6 +244,59 @@ public sealed class AdminTests(LumiApiFactory factory)
         Assert.Contains(high.PlayerId, ids);
         Assert.Contains(low.PlayerId, ids);
         Assert.True(ids.IndexOf(high.PlayerId) < ids.IndexOf(low.PlayerId));
+    }
+
+    [Fact]
+    public async Task Leaderboard_hides_players_hidden_by_admin()
+    {
+        var shown = await factory.CreateClient().RegisterAsync();
+        var hidden = await factory.CreateClient().RegisterAsync();
+        await factory.As(shown).PutAsJsonAsync("/api/v1/worlds/me", Snapshot(40));
+        await factory.As(hidden).PutAsJsonAsync("/api/v1/worlds/me", Snapshot(998));
+        await ExecAsync("update players set hide_from_leaderboard = true where id = @p", hidden.PlayerId);
+
+        var board = await (await factory.As(shown).GetAsync("/api/v1/leaderboard?limit=50")).JsonAsync();
+        var ids = board.GetProperty("items").EnumerateArray()
+            .Select(i => i.GetProperty("playerId").GetString()).ToList();
+
+        Assert.DoesNotContain(hidden.PlayerId, ids);
+        Assert.Contains(shown.PlayerId, ids);
+    }
+
+    // Duyệt mọi route /api/v1/admin/* đang map trên server: token player thường phải nhận 403 FORBIDDEN ở tất cả,
+    // không có token thì 401. Thêm route admin mới mà quên RequireAdmin() thì test này hỏng.
+    [Fact]
+    public async Task Every_admin_route_rejects_players_and_anonymous_callers()
+    {
+        var player = factory.As(await factory.CreateClient().RegisterAsync());
+        var anonymous = factory.CreateClient();
+
+        var routes = factory.Services.GetRequiredService<Microsoft.AspNetCore.Routing.EndpointDataSource>().Endpoints
+            .OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
+            .Where(e => e.RoutePattern.RawText?.TrimStart('/').StartsWith("api/v1/admin", StringComparison.OrdinalIgnoreCase) == true)
+            // Trang đăng nhập admin là route ẩn danh duy nhất (test riêng ở AdminTokenTests)
+            .Where(e => !e.RoutePattern.RawText!.TrimStart('/').Equals("api/v1/admin/login", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(e => (e.Metadata.GetMetadata<Microsoft.AspNetCore.Routing.HttpMethodMetadata>()?.HttpMethods ?? ["GET"])
+                .Select(method => (method, path: "/" + System.Text.RegularExpressions.Regex.Replace(
+                    e.RoutePattern.RawText!.TrimStart('/'), @"\{[^}]+\}", _ => Guid.NewGuid().ToString()))))
+            .ToList();
+
+        Assert.True(routes.Count >= 10, $"Chỉ thấy {routes.Count} route admin");
+
+        foreach (var (method, path) in routes)
+        {
+            HttpRequestMessage Request() => new(new HttpMethod(method), path)
+            {
+                Content = method is "POST" or "PUT" ? JsonContent.Create(new { }) : null
+            };
+
+            var asPlayer = await player.SendAsync(Request());
+            Assert.True(asPlayer.StatusCode == HttpStatusCode.Forbidden, $"{method} {path} với token player trả {(int)asPlayer.StatusCode}");
+            Assert.Equal("FORBIDDEN", await asPlayer.CodeAsync());
+
+            var asAnonymous = await anonymous.SendAsync(Request());
+            Assert.True(asAnonymous.StatusCode == HttpStatusCode.Unauthorized, $"{method} {path} không token trả {(int)asAnonymous.StatusCode}");
+        }
     }
 
     [Fact]

@@ -25,7 +25,7 @@ public sealed class AdminDailyStatsTests(LumiApiFactory factory)
             .CreateCommand("update players set role = 'admin' where id = @p");
         cmd.Parameters.AddWithValue("p", Guid.Parse(admin.PlayerId));
         await cmd.ExecuteNonQueryAsync();
-        return admin;
+        return await factory.AdminLoginAsync(admin);
     }
 
     private static async Task<HttpResponseMessage> PostAsync(HttpClient client, string url, object? body)
@@ -141,4 +141,73 @@ public sealed class AdminDailyStatsTests(LumiApiFactory factory)
         // /admin/stats cũ vẫn chạy
         Assert.Equal(HttpStatusCode.OK, (await factory.As(admin).GetAsync("/api/v1/admin/stats?days=7")).StatusCode);
     }
+
+    [Fact]
+    public async Task Vietnam_midnight_splits_two_adjacent_registrations()
+    {
+        var admin = await AdminAsync();
+        var a = await factory.CreateClient().RegisterAsync();
+        var b = await factory.CreateClient().RegisterAsync();
+        await using var cmd = factory.Services.GetRequiredService<NpgsqlDataSource>().CreateCommand("""
+            update players set created_at = case when id=@a then timestamptz '2003-02-01 16:59:59.999Z'
+                else timestamptz '2003-02-01 17:00:00Z' end where id in (@a,@b)
+            """);
+        cmd.Parameters.AddWithValue("a", Guid.Parse(a.PlayerId));
+        cmd.Parameters.AddWithValue("b", Guid.Parse(b.PlayerId));
+        Assert.Equal(2, await cmd.ExecuteNonQueryAsync());
+        var client = factory.As(admin);
+        var daily = await (await client.GetAsync("/api/v1/admin/stats/daily?from=2003-02-01&to=2003-02-02")).JsonAsync();
+        var days = daily.GetProperty("days").EnumerateArray().ToList();
+        Assert.Equal(2, days.Count);
+        foreach (var day in days)
+        {
+            var date = day.GetProperty("day").GetString();
+            Assert.Equal(1, At(day, "players", "new"));
+            var dashboard = await (await client.GetAsync($"/api/v1/admin/dashboard/accounts?from={date}&to={date}")).JsonAsync();
+            Assert.Equal(1, dashboard.GetProperty("new").GetInt32());
+        }
+    }
+
+    [Fact]
+    public async Task Ad_dashboard_counts_unique_starts_and_attributes_rewards_to_the_ticket_date()
+    {
+        var admin = await AdminAsync();
+        var a = await factory.CreateClient().RegisterAsync();
+        var b = await factory.CreateClient().RegisterAsync();
+        const string path = "/api/v1/admin/dashboard/ads?from=2004-01-01&to=2004-01-03";
+        Assert.Equal(HttpStatusCode.Forbidden, (await factory.As(a).GetAsync(path)).StatusCode);
+        var client = factory.As(admin);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync(path + "&size=51")).StatusCode);
+
+        await using var cmd = factory.Services.GetRequiredService<NpgsqlDataSource>().CreateCommand("""
+            insert into ad_tickets(id,player_id,ticket_hash,purpose,status,created_at,started_at,completed_at,claimed_at,expires_at)
+            select gen_random_uuid(),player,uuid_send(gen_random_uuid())||uuid_send(gen_random_uuid()),'lab_speedup',
+                   state,t,t+interval '1 second',case when state='Claimed' then t+interval '30 seconds' end,
+                   case when state='Claimed' then t+interval '32 seconds' end,expiry
+            from (values
+                (@a,'Claimed',timestamptz '2004-01-01 16:59:59Z',timestamptz '2004-01-01 17:10Z'),
+                (@a,'Started',timestamptz '2004-01-01 17:00Z',timestamptz '2004-01-01 17:10Z'),
+                (@b,'Started',timestamptz '2004-01-01 18:00Z',now()+interval '5 minutes'),
+                (@b,'Started',timestamptz '2004-01-03 17:00Z',now()+interval '5 minutes')
+            ) as v(player,state,t,expiry)
+            """);
+        cmd.Parameters.AddWithValue("a", Guid.Parse(a.PlayerId));
+        cmd.Parameters.AddWithValue("b", Guid.Parse(b.PlayerId));
+        Assert.Equal(4, await cmd.ExecuteNonQueryAsync());
+
+        var report = await (await client.GetAsync(path + $"&playerId={a.PlayerId}&size=1&page=2")).JsonAsync();
+        Assert.Equal(3, At(report, "summary", "started"));
+        Assert.Equal(2, At(report, "summary", "viewers"));
+        Assert.Equal(1, At(report, "summary", "dropped"));
+        Assert.Equal(1, report.GetProperty("daily")[0].GetProperty("claimed").GetInt32());
+        Assert.Equal(2, report.GetProperty("daily")[1].GetProperty("issued").GetInt32());
+        Assert.Equal(0, report.GetProperty("daily")[2].GetProperty("issued").GetInt32());
+        Assert.Equal(a.Username, report.GetProperty("top")[0].GetProperty("username").GetString());
+        Assert.Equal(2, report.GetProperty("total").GetInt32());
+        var item = Assert.Single(report.GetProperty("items").EnumerateArray());
+        Assert.Equal(a.Username, item.GetProperty("username").GetString());
+        Assert.False(item.TryGetProperty("ticket_hash", out _));
+        Assert.False(item.TryGetProperty("session_id", out _));
+    }
+
 }

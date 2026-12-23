@@ -139,6 +139,7 @@ public static class MarketEndpoints
         {
             await using var conn = await db.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
+            if (await SessionAccess.GuardAsync(tx, user, ct) is { } sessionError) return sessionError;
 
             var stored = await OpKeys.FindAsync(conn, tx, playerId, opKey, ct);
             if (stored != null)
@@ -212,6 +213,7 @@ public static class MarketEndpoints
             await OpKeys.SaveAsync(conn, tx, playerId, opKey, 201, json, ct);
             await ActionLog.WriteAsync(conn, playerId, "market.list",
                 new { listingId = id, resourceId, amount, priceCoins = price }, tx, ct);
+            await UpdateRelay.Notify(tx, "market", ct);
             await tx.CommitAsync(ct);
 
             return Results.Content(json, "application/json", statusCode: 201);
@@ -235,6 +237,7 @@ public static class MarketEndpoints
         {
             await using var conn = await db.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
+            if (await SessionAccess.GuardAsync(tx, user, ct) is { } sessionError) return sessionError;
 
             // Khóa lô trước rồi mới đọc mã op: request trùng phải chờ ở đây và thấy kết quả của request đầu
             var lot = await LockListingAsync(conn, tx, id, ct);
@@ -278,6 +281,7 @@ public static class MarketEndpoints
             await OpKeys.SaveAsync(conn, tx, playerId, opKey, 200, json, ct);
             await ActionLog.WriteAsync(conn, playerId, "market.buy",
                 new { listingId = id, sellerId = lot.SellerId, resourceId = lot.ResourceId, amount = lot.Amount, priceCoins = lot.PriceCoins, fee }, tx, ct);
+            await UpdateRelay.Notify(tx, "market", ct);
             await tx.CommitAsync(ct);
 
             return Results.Content(json, "application/json", statusCode: 200);
@@ -301,6 +305,7 @@ public static class MarketEndpoints
         {
             await using var conn = await db.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(ct);
+            if (await SessionAccess.GuardAsync(tx, user, ct) is { } sessionError) return sessionError;
 
             var lot = await LockListingAsync(conn, tx, id, ct);
             if (lot == null)
@@ -331,6 +336,7 @@ public static class MarketEndpoints
             await OpKeys.SaveAsync(conn, tx, playerId, opKey, 200, json, ct);
             await ActionLog.WriteAsync(conn, playerId, "market.cancel",
                 new { listingId = id, resourceId = lot.ResourceId, amount = lot.Amount }, tx, ct);
+            await UpdateRelay.Notify(tx, "market", ct);
             await tx.CommitAsync(ct);
 
             return Results.Content(json, "application/json", statusCode: 200);
@@ -413,7 +419,7 @@ with expired as (
 insert into inbox_items (id, player_id, kind, payload)
 select gen_random_uuid(), seller_id, 'ItemsReturned',
        jsonb_build_object('listingId', id, 'resourceId', resource_id, 'amount', amount, 'reason', 'expired')
-from expired";
+from expired returning pg_notify('lumi_updates', player_id::text), pg_notify('lumi_updates', 'market')";
 
     /// <summary>Đóng mọi lô hết hạn và xếp hàng trả vào hộp thư. Trả về số mục đã tạo.</summary>
     public static async Task<int> RunOnceAsync(NpgsqlDataSource db, CancellationToken ct = default)

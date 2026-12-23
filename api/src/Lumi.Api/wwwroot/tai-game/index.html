@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tải LumiWorld cho PC — LumiWorld</title>
+<meta name="description" content="Tải bộ cài LumiWorld cho Windows 10/11 (64-bit): phiên bản mới nhất, dung lượng, cấu hình tối thiểu và hướng dẫn cài đặt.">
+<meta name="theme-color" content="#041513">
+<link rel="canonical" href="/tai-game/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="LumiWorld">
+<meta property="og:locale" content="vi_VN">
+<meta property="og:title" content="Tải LumiWorld cho PC — LumiWorld">
+<meta property="og:description" content="Tải bộ cài LumiWorld cho Windows 10/11 (64-bit): phiên bản mới nhất, dung lượng, cấu hình tối thiểu và hướng dẫn cài đặt.">
+<meta property="og:url" content="/tai-game/">
+<meta property="og:image" content="/assets/img/og-cover.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Creation Lab trong game LumiWorld">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/assets/img/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/assets/img/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/assets/img/apple-touch-icon.png">
+<link rel="preload" href="/assets/fonts/BeVietnamPro-400-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/css/site.css?v=11">
+<script type="module" src="/assets/js/bg.js?v=11"></script>
+<script type="module" src="/assets/js/download.js?v=11"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Bỏ qua, tới nội dung chính</a>
+<canvas id="bio-canvas" aria-hidden="true"></canvas>
+<div class="aurora" aria-hidden="true"></div>
+
+<!-- ─── Top Navigation ─── -->
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/">
+      <span class="brand-hex" aria-hidden="true">⬡</span>
+      <span>LumiWorld</span>
+    </a>
+    <button id="navToggle" class="nav-toggle" type="button" aria-expanded="false" aria-controls="mainNav" aria-label="Mở menu">☰</button>
+    <nav id="mainNav" class="nav-links" aria-label="Điều hướng chính">
+      <a href="/#features">Thế giới</a>
+      <a href="/huong-dan/">Hướng dẫn</a>
+      <a href="/tai-game/">Tải game</a>
+      <a href="/xep-hang/">Xếp hạng</a>
+      <button type="button" class="btn btn-ghost btn-sm admin-mobile" data-admin-entry hidden>Vào trang quản trị</button>
+    </nav>
+    <div class="nav-actions">
+      <div id="userChip" class="user-chip show" hidden>
+        <a id="userNameLabel" class="user-name" href="/tai-khoan/" title="Tài khoản của tôi">Player</a>
+        <span id="userGemPill" class="gem-pill">💎 --</span>
+        <a class="btn btn-gold btn-sm" href="/topup/">Nạp Gem</a>
+        <button type="button" class="btn btn-ghost btn-sm admin-desktop" data-admin-entry hidden>Vào trang quản trị</button>
+        <button id="logoutBtn" class="btn btn-ghost btn-sm" type="button">Đăng xuất</button>
+      </div>
+      <div id="guestActions" class="guest-actions">
+        <a class="btn btn-ghost" href="/dang-nhap/" data-auth-link="login">Đăng nhập</a>
+        <a class="btn btn-primary" href="/dang-nhap/?tab=dang-ky" data-auth-link="register">Đăng ký</a>
+      </div>
+    </div>
+  </div>
+</header>
+<p id="adminNotice" class="container admin-notice" role="status" hidden></p>
+
+<main id="main" class="wrap">
+  <div class="page-head">
+    <div class="section-eyebrow">LumiWorld Launcher</div>
+    <h1 class="section-title">Tải launcher cho Windows</h1>
+    <p class="section-sub">Theo dõi thông tin phát hành và cấu hình máy đề xuất.</p>
+  </div>
+
+  <div class="download-grid">
+    <div class="dl-card">
+      <span class="pill-tag">LumiWorld PC</span>
+      <h2 class="dl-title">LumiWorld cho Windows 64-bit</h2>
+      <p id="dlStatus" class="dl-desc" role="status">Bản Windows đang được hoàn thiện. Bạn có thể đăng ký tài khoản trước.</p>
+      <div class="dl-meta">
+        <span class="meta-chip">Phiên bản: <strong id="dlVersion">—</strong></span>
+        <span class="meta-chip">Phát hành: <strong id="dlDate">—</strong></span>
+        <span class="meta-chip">Bộ cài: <strong id="dlSize">—</strong></span>
+        <span class="meta-chip">Tải game: <strong id="gameSize">—</strong></span>
+        <span class="meta-chip">Sau cài đặt: <strong id="installedSize">—</strong></span>
+      </div>
+      <div class="dl-actions">
+        <a id="dlButton" class="btn btn-primary" href="/tai-game/" rel="noopener" hidden>↓ Tải launcher cho Windows</a>
+        <button id="dlSoon" class="btn btn-primary" type="button" disabled>Sắp ra mắt</button>
+        <a class="btn btn-ghost" href="/dang-nhap/?tab=dang-ky" data-auth-link="register">Đăng ký tài khoản trước</a>
+      </div>
+      <template id="dlSha"></template>
+    </div>
+
+    <div class="glass-card">
+      <h3 class="spec-title">Cấu hình tối thiểu</h3>
+      <ul id="dlSpecs" class="spec-list">
+        <li><span>Hệ điều hành</span><strong>Windows 10/11 64-bit</strong></li>
+        <li><span>Vi xử lý (CPU)</span><strong>Intel Core i3 / Ryzen 3+</strong></li>
+        <li><span>Bộ nhớ RAM</span><strong>8 GB RAM</strong></li>
+        <li><span>Đồ họa (GPU)</span><strong>DirectX 11 / Shader 4.5</strong></li>
+        <li><span>Dung lượng trống</span><strong id="diskSpace">Đang cập nhật</strong></li>
+        <li><span>Kết nối mạng</span><strong>Cần mạng để đồng bộ Save &amp; Gem</strong></li>
+      </ul>
+    </div>
+  </div>
+
+
+
+  <section class="section glass-card">
+    <h2 class="spec-title">Cách cài launcher</h2>
+    <ol>
+      <li>Tải <strong>LumiWorldSetup.exe</strong>.</li>
+      <li>Mở bộ cài. Launcher sẽ kiểm tra bản game mới nhất khi khởi động.</li>
+      <li>Chọn <strong>Cài game</strong>.</li>
+    </ol>
+  </section>
+
+  <section id="changelogSection" class="section" aria-labelledby="changelogTitle" hidden>
+    <div class="section-head">
+      <div>
+        <div class="section-eyebrow">Changelog</div>
+        <h2 id="changelogTitle" class="section-title">Nhật ký thay đổi</h2>
+      </div>
+    </div>
+    <div class="glass-card">
+      <ul id="dlChangelog" class="changelog"></ul>
+    </div>
+  </section>
+
+  <footer>
+    <div>© 2026 LumiWorld Studio · Bio-Tech Nature Sanctuary</div>
+    <nav class="footer-links" aria-label="Liên kết cuối trang">
+      <a href="/huong-dan/">Hướng dẫn</a>
+      <a href="/tai-game/">Tải game</a>
+      <a href="/xep-hang/">Xếp hạng</a>
+      <a href="/ho-tro/">Hỗ trợ</a>
+      <a href="/chinh-sach/">Chính sách bảo mật</a>
+      <a href="/dieu-khoan/">Điều khoản sử dụng</a>
+      <a href="/dieu-khoan/#do-tuoi">Độ tuổi &amp; giờ chơi</a>
+    </nav>
+  </footer>
+</main>
+</body>
+</html>

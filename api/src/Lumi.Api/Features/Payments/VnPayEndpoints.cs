@@ -34,8 +34,11 @@ public static class VnPayEndpoints
     private static async Task<IResult> PayWithTicket(
         Guid? order, string? ticket, HttpRequest http, NpgsqlDataSource db, IConfiguration configuration, CancellationToken ct)
     {
+        // The browser only exchanges this single-use ticket for a redirect, never a web session.
+        http.HttpContext.Response.Headers.CacheControl = "private, no-store";
+        http.HttpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
         if (order is not Guid id || string.IsNullOrEmpty(ticket))
-            return Page("Payment link is incomplete", "Go back to the game and choose a package again.", false);
+            return Page("Liên kết thanh toán chưa đầy đủ", "Hãy quay lại game và chọn lại gói Gem.", false);
 
         OrderRow? row;
         await using (var conn = await db.OpenConnectionAsync(ct))
@@ -51,8 +54,8 @@ public static class VnPayEndpoints
         }
 
         if (row == null)
-            return Page("This payment link has expired or was already used",
-                "Go back to the game and choose a package again. You have not been charged.", false);
+            return Page("Liên kết thanh toán đã hết hạn hoặc đã được sử dụng",
+                "Quay lại game để kiểm tra đơn hiện tại trước khi tạo đơn mới.", false);
 
         return RedirectFor(row, http, configuration);
     }
@@ -75,8 +78,11 @@ public static class VnPayEndpoints
 
     private static IResult RedirectFor(OrderRow row, HttpRequest http, IConfiguration configuration)
     {
-        string? url = ProviderUrl(row, http, configuration, out string? problem);
-        return url == null ? Page("Payment is not available right now", problem!, false) : Results.Redirect(url);
+        string? url = ProviderUrl(row, http, configuration, out _);
+        return url == null
+            ? Page("Tạm thời chưa thể thanh toán",
+                row.Provider == "sepay" ? "SePay chưa khả dụng. Hãy chọn VNPay." : "Máy chủ chưa cấu hình khóa VNPay.", false)
+            : Results.Redirect(url);
     }
 
     private static string? ProviderUrl(OrderRow row, HttpRequest http, IConfiguration configuration, out string? problem)
@@ -159,45 +165,61 @@ public static class VnPayEndpoints
     private static async Task<IResult> Return(
         HttpRequest http, NpgsqlDataSource db, IConfiguration configuration, VnPayClient vnPay, CancellationToken ct)
     {
+        http.HttpContext.Response.Headers.CacheControl = "private, no-store";
+        http.HttpContext.Response.Headers["Referrer-Policy"] = "no-referrer";
         var options = VnPayOptions.From(configuration);
-        if (!VnPaySigner.Verify(options, http.Query))
-            return Page("We could not verify this payment", "The payment response was not signed by VNPay. No Gems were added.", false);
+        var query = http.Query;
+        if (!VnPaySigner.Verify(options, query) || query["vnp_TmnCode"] != options.TmnCode ||
+            string.IsNullOrWhiteSpace(query["vnp_TxnRef"]) || string.IsNullOrWhiteSpace(query["vnp_ResponseCode"]))
+            return Page("Không thể xác minh giao dịch", "Hãy kiểm tra trạng thái đơn trong game trước khi thanh toán lại.", false);
 
-        string code = http.Query["vnp_TxnRef"].ToString();
+        // The signed return identifies an order, not the user of the current browser.
+        // Show only its public outcome. The website loads private details from the owner's API.
+        string code = query["vnp_TxnRef"].ToString();
         OrderRow? row = await FindAsync(db, "order_code = @k", code, ct);
-        if (row == null) return Page("Order not found", $"Order {code} does not exist.", false);
+        if (row == null || row.Provider != "vnpay")
+            return Page("Không tìm thấy đơn nạp", "Hãy kiểm tra lại đơn trong game hoặc liên hệ hỗ trợ.", false);
+        if (!long.TryParse(query["vnp_Amount"], NumberStyles.None, CultureInfo.InvariantCulture, out var amountTimes100)
+            || amountTimes100 != (long)row.AmountVnd * 100)
+            return AmountMismatch();
 
-        string responseCode = http.Query["vnp_ResponseCode"].ToString();
-        if (row.Status == "Paid") return Paid(row);
+        if (row.Status is "Paid" or "Cancelled" or "Failed") return Outcome(row.Status);
 
+        string responseCode = query["vnp_ResponseCode"].ToString();
         if (responseCode != "00")
         {
             if (row.Status == "Pending")
-                await GemCredit.CloseOrderAsync(db, code, responseCode == "24" ? "Cancelled" : "Failed", Callback(http.Query, "return"), ct);
-            return Page(responseCode == "24" ? "Payment cancelled" : "Payment was not completed",
-                $"Order {code}: no money was taken and no Gems were added (VNPay code {responseCode}).", false);
+                await GemCredit.CloseOrderAsync(db, code, responseCode == "24" ? "Cancelled" : "Failed", Callback(query, "return"), ct);
         }
-
-        // Thành công theo trình duyệt: hỏi lại VNPay (QueryDR) trước khi cộng Gem
-        CreditResult? result = await ConfirmWithQueryAsync(db, vnPay, row, ct);
-
-        // QueryDR không trả lời được (sandbox VNPay luôn trả 99 "Unexpected error"): dữ liệu Return URL đã có chữ ký
-        // HMAC-SHA512 của VNPay bằng secret của mình nên không giả được; cộng theo đó khi cả hai mã đều 00 và đúng số tiền.
-        // Tắt bằng Payments:VnPay:TrustSignedReturn=false khi đã có IPN cố định (production).
-        if (result == null && configuration.GetValue("Payments:VnPay:TrustSignedReturn", true)
-            && http.Query["vnp_TransactionStatus"] == "00"
-            && long.TryParse(http.Query["vnp_Amount"], NumberStyles.None, CultureInfo.InvariantCulture, out long amountTimes100))
+        else
         {
-            result = await GemCredit.CreditOrderAsync(db, code, amountTimes100 / 100, "vnpay:" + http.Query["vnp_TransactionNo"],
-                Callback(http.Query, "return-signed"), ct);
-            if (result == CreditResult.AmountMismatch)
-                return Page("Payment amount does not match", $"Order {code}: please contact support. No Gems were added.", false);
+            var result = await ConfirmWithQueryAsync(db, vnPay, row, ct);
+            // Preserve the configured sandbox fallback when QueryDR has no result.
+            if (result == null && configuration.GetValue("Payments:VnPay:TrustSignedReturn", true)
+                && query["vnp_TransactionStatus"] == "00" && !string.IsNullOrWhiteSpace(query["vnp_TransactionNo"]))
+            {
+                result = await GemCredit.CreditOrderAsync(db, code, row.AmountVnd, "vnpay:" + query["vnp_TransactionNo"],
+                    Callback(query, "return-signed"), ct);
+            }
+            if (result == CreditResult.AmountMismatch) return AmountMismatch();
         }
 
-        if (result is CreditResult.Credited or CreditResult.AlreadyPaid) return Paid(row);
-        return Page("Payment received, confirming",
-            $"Order {code} is being confirmed with VNPay. Your {row.Gems} Gems will arrive in a minute; you can return to the game.", true);
+        // A concurrent confirmation or expiry may have won. Display the committed state.
+        var current = await FindAsync(db, "id = @k", row.Id, ct);
+        return Outcome(current?.Status);
     }
+
+    private static IResult AmountMismatch() =>
+        Page("Số tiền thanh toán không khớp", "Vui lòng liên hệ hỗ trợ để kiểm tra giao dịch trước khi thử lại.", false);
+
+    private static IResult Outcome(string? status) => status switch
+    {
+        "Paid" => Page("Thanh toán thành công", "Gem đã được cộng vào tài khoản tạo đơn. Bạn có thể đóng thẻ này và quay lại game.", true, status),
+        "Cancelled" => Page("Đã hủy thanh toán", "Đơn nạp đã được hủy. Bạn có thể quay lại game để chọn gói Gem khác.", false, status),
+        "Failed" => Page("Thanh toán không thành công", "Đơn nạp chưa được cộng Gem. Nếu đã bị trừ tiền, hãy liên hệ hỗ trợ trước khi thử lại.", false, status),
+        "Expired" => Page("Đơn nạp đã hết hạn", "Nếu bạn đã thanh toán, hãy chờ đối soát và kiểm tra trong game trước khi nạp lại.", false, status),
+        _ => Page("Đang xác nhận thanh toán", "LumiWorld đang kiểm tra giao dịch. Hãy quay lại game để theo dõi và đừng thanh toán lại trong lúc chờ.", true, "Pending")
+    };
 
     /// <summary>QueryDR rồi cộng Gem nếu VNPay xác nhận thành công. Null khi không hỏi được VNPay.</summary>
     internal static async Task<CreditResult?> ConfirmWithQueryAsync(NpgsqlDataSource db, VnPayClient vnPay, OrderRow row, CancellationToken ct)
@@ -250,24 +272,46 @@ public static class VnPayEndpoints
 
     private static IResult Rsp(string code, string message) => Results.Json(new { RspCode = code, Message = message }, VnPayJson);
 
-    private static IResult Paid(OrderRow row) =>
-        Page("Payment successful", $"+{row.Gems} Gems were added to your account (order {row.Code}). You can close this tab and return to the game.", true);
-
-    /// <summary>Trang kết quả ngắn gọn (tiếng Anh), không cần đăng nhập, không chứa dữ liệu riêng ngoài mã đơn.</summary>
-    internal static IResult Page(string title, string message, bool ok)
+    private static IResult Page(string title, string message, bool ok, string? status = null)
     {
         string t = WebUtility.HtmlEncode(title), m = WebUtility.HtmlEncode(message);
-        string color = ok ? "#24804a" : "#b4372b";
+        string tone = status is "Pending" or "Expired" ? "waiting" : ok ? "paid" : "warning";
+        string symbol = status switch
+        {
+            "Paid" => "M5 12l4 4L19 6",
+            "Pending" or "Expired" => "M12 6v6l4 2",
+            "Cancelled" => "M7 7l10 10M7 17L17 7",
+            _ => "M12 6v7M12 17v.2"
+        };
+        string script = status == null ? "" : """<script type="module" src="/topup/return.js?v=21"></script>""";
         string html = $$"""
-            <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-            <meta name="robots" content="noindex"><title>{{t}} - LumiWorld</title></head>
-            <body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f6f9;font:16px/1.5 system-ui,sans-serif;color:#17202c">
-            <main style="max-width:420px;margin:16px;padding:28px;background:#fff;border:1px solid #dde3ea;border-radius:12px;text-align:center">
-            <h1 style="font-size:22px;margin:0 0 12px;color:{{color}}">{{t}}</h1><p style="margin:0 0 20px">{{m}}</p>
-            <a href="/topup" style="color:#2563c9">Go to the top-up page</a></main></body></html>
+            <!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
+            <title>{{t}} · LumiWorld</title>
+            <link rel="icon" href="/assets/img/favicon.svg" type="image/svg+xml">
+            <link rel="stylesheet" href="/assets/css/site.css?v=18">
+            <link rel="stylesheet" href="/topup/topup.css?v=21">{{script}}</head>
+            <body class="receipt">
+              <div class="aurora" aria-hidden="true"></div>
+              <header class="topbar"><div class="topbar-inner">
+                <a class="brand" href="/" aria-label="LumiWorld · Về trang chủ"><span class="brand-hex" aria-hidden="true">⬡</span>LumiWorld</a>
+              </div></header>
+              <main class="page"><section class="panel {{tone}}" aria-labelledby="result-title">
+                <svg class="outcome" width="76" height="76" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" stroke-width="1.2"/><path d="{{symbol}}" stroke-width="2"/>
+                </svg>
+                <div class="provider">Nạp Gem · VNPay</div>
+                <h1 id="result-title">{{t}}</h1>
+                <p>{{m}}</p>
+                <div id="order-details" aria-live="polite" hidden></div>
+                <a href="/" class="btn btn-primary">Về trang chủ</a>
+                <a class="help" href="/ho-tro/">Liên hệ hỗ trợ</a>
+              </section></main>
+            </body></html>
             """;
         return Results.Content(html, "text/html; charset=utf-8");
     }
+
 }
 
 /// <summary>
